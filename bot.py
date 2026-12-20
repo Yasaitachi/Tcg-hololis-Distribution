@@ -24,6 +24,29 @@ REGION_ROLE_NAMES = (
     "県南エリア",
 )
 
+DEFAULT_REGION_ROLE_IDS = {
+    "那須エリア": 1584017762555138208,
+    "県央エリア": 1584018067892211774,
+    "県東エリア": 1584018121029591130,
+    "日光エリア": 1584018020320280606,
+    "県南エリア": 1584018179406037104,
+}
+
+ROLE_ID_ENV_NAMES = {
+    "那須エリア": "NASU_ROLE_ID",
+    "県央エリア": "KENOU_ROLE_ID",
+    "県東エリア": "KENTOH_ROLE_ID",
+    "日光エリア": "NIKKO_ROLE_ID",
+    "県南エリア": "KENNAN_ROLE_ID",
+}
+
+
+def region_role_ids() -> dict[str, int]:
+    return {
+        region: int(os.getenv(ROLE_ID_ENV_NAMES[region], str(default_id)))
+        for region, default_id in DEFAULT_REGION_ROLE_IDS.items()
+    }
+
 # Source colors used by the supplied Tochigi region illustration.
 # (R, G, B, tolerance): region role.
 # This approximation follows the illustration's major fill areas. If you replace
@@ -86,10 +109,17 @@ async def region_distribution(interaction: discord.Interaction) -> None:
     await interaction.response.defer(thinking=True)
 
     role_counts = Counter()
-    for member in interaction.guild.members:
+    role_ids = region_role_ids()
+    region_by_role_id = {role_id: region for region, role_id in role_ids.items()}
+
+    async for member in interaction.guild.fetch_members(limit=None):
         if member.bot:
             continue
-        member_region_roles = [role.name for role in member.roles if role.name in REGION_ROLE_NAMES]
+        member_region_roles = [
+            region_by_role_id[role.id]
+            for role in member.roles
+            if role.id in region_by_role_id
+        ]
         if member_region_roles:
             role_counts[member_region_roles[0]] += 1
 
@@ -120,13 +150,14 @@ async def region_distribution(interaction: discord.Interaction) -> None:
 
 @bot.event
 async def on_ready() -> None:
+    if bot.user:
+        print(f"Logged in as {bot.user}")
     if interaction_guild_id := os.getenv("GUILD_ID"):
         guild = discord.Object(id=int(interaction_guild_id))
         tree.copy_global_to(guild=guild)
         await tree.sync(guild=guild)
     else:
         await tree.sync()
-    print(f"Logged in as {bot.user}")
 
 
 if __name__ == "__main__":
