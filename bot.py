@@ -1,12 +1,11 @@
 import io
 import os
 from collections import Counter
-from pathlib import Path
 
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 
 load_dotenv()
@@ -47,24 +46,6 @@ def region_role_ids() -> dict[str, int]:
         for region, default_id in DEFAULT_REGION_ROLE_IDS.items()
     }
 
-# Source colors used by the supplied Tochigi region illustration.
-# (R, G, B, tolerance): region role.
-# This approximation follows the illustration's major fill areas. If you replace
-# the source map, update these mappings after sampling its fill colors.
-SOURCE_COLORS = (
-    ((103, 198, 51), 18, "那須エリア"),       # green
-    ((137, 105, 204), 22, "県央エリア"),      # purple
-    ((247, 145, 39), 18, "県央エリア"),       # orange
-    ((83, 171, 210), 22, "日光エリア"),        # blue
-    ((145, 144, 103), 22, "県東エリア"),      # gray-brown
-    ((239, 94, 101), 22, "県南エリア"),       # red
-)
-
-
-def color_distance(pixel: tuple[int, int, int], source: tuple[int, int, int]) -> float:
-    return sum((a - b) ** 2 for a, b in zip(pixel, source)) ** 0.5
-
-
 def heat_color(count: int, maximum: int) -> tuple[int, int, int]:
     if maximum <= 0 or count <= 0:
         return (225, 225, 225)
@@ -84,19 +65,104 @@ def heat_color(count: int, maximum: int) -> tuple[int, int, int]:
     return stops[-1][1]
 
 
-def recolor_map(source_path: Path, counts: dict[str, int]) -> io.BytesIO:
-    image = Image.open(source_path).convert("RGB")
-    pixels = image.load()
-    maximum = max(counts.values(), default=0)
-    region_colors = {name: heat_color(counts.get(name, 0), maximum) for name in REGION_ROLE_NAMES}
+TOCHIGI_OUTLINE = [
+    (265, 55), (300, 38), (330, 48), (360, 38), (390, 58),
+    (430, 58), (470, 78), (510, 98), (530, 128), (550, 170),
+    (550, 220), (565, 260), (555, 300), (575, 340), (590, 380),
+    (575, 430), (560, 480), (550, 520), (530, 560), (500, 600),
+    (460, 625), (420, 650), (370, 665), (330, 635), (280, 620),
+    (240, 600), (210, 565), (180, 530), (150, 500), (160, 450),
+    (135, 410), (120, 370), (105, 330), (115, 290), (100, 250),
+    (115, 220), (120, 180), (145, 145), (175, 115), (205, 85),
+    (235, 65),
+]
 
-    for y in range(image.height):
-        for x in range(image.width):
-            pixel = pixels[x, y]
-            for source, tolerance, region in SOURCE_COLORS:
-                if color_distance(pixel, source) <= tolerance:
-                    pixels[x, y] = region_colors[region]
-                    break
+REGION_POLYGONS = {
+    "那須エリア": [(80, 35), (540, 35), (560, 240), (470, 290), (380, 270), (300, 310), (250, 280), (150, 300), (90, 250)],
+    "県央エリア": [(90, 250), (250, 280), (380, 270), (420, 370), (330, 460), (220, 430), (100, 390)],
+    "県東エリア": [(380, 270), (560, 240), (580, 430), (460, 500), (330, 460), (420, 370)],
+    "日光エリア": [(80, 150), (250, 280), (300, 310), (330, 460), (220, 430), (100, 390), (90, 250)],
+    "県南エリア": [(100, 390), (330, 460), (460, 500), (580, 430), (570, 650), (380, 690), (200, 620), (90, 520)],
+}
+
+REGION_LABELS = {
+    "那須エリア": ("Nasu", 350, 175),
+    "県央エリア": ("Ken-ou", 235, 365),
+    "県東エリア": ("Ken-toh", 455, 385),
+    "日光エリア": ("Nikko", 175, 470),
+    "県南エリア": ("Ken-nan", 350, 575),
+}
+
+
+def create_region_map(counts: dict[str, int]) -> io.BytesIO:
+    width, height = 640, 720
+    image = Image.new("RGB", (width, height), (248, 250, 252))
+    province_mask = Image.new("1", (width, height), 0)
+    province_draw = ImageDraw.Draw(province_mask)
+    province_draw.polygon(TOCHIGI_OUTLINE, fill=1)
+
+    region_masks = {}
+    for region, polygon in REGION_POLYGONS.items():
+        mask = Image.new("1", (width, height), 0)
+        ImageDraw.Draw(mask).polygon(polygon, fill=1)
+        region_masks[region] = mask
+
+    maximum = max(counts.values(), default=0)
+    region_colors = {
+        region: heat_color(counts.get(region, 0), maximum)
+        for region in REGION_ROLE_NAMES
+    }
+    provinces = province_mask.load()
+    assignment = {}
+
+    for y in range(height):
+        for x in range(width):
+            if not provinces[x, y]:
+                continue
+            containing = [
+                region for region in REGION_ROLE_NAMES
+                if region_masks[region].getpixel((x, y))
+            ]
+            if containing:
+                assignment[x, y] = containing[0]
+                continue
+
+            nearest_region = min(
+                REGION_LABELS,
+                key=lambda region: (x - REGION_LABELS[region][1]) ** 2
+                + (y - REGION_LABELS[region][2]) ** 2,
+            )
+            assignment[x, y] = nearest_region
+
+    pixels = image.load()
+    for (x, y), region in assignment.items():
+        pixels[x, y] = region_colors[region]
+
+    draw = ImageDraw.Draw(image)
+    for (x, y), region in assignment.items():
+        for dx, dy in ((1, 0), (0, 1)):
+            neighbor = assignment.get((x + dx, y + dy))
+            if neighbor is not None and neighbor != region:
+                draw.point((x, y), fill=(255, 255, 255))
+
+    draw.line(TOCHIGI_OUTLINE + [TOCHIGI_OUTLINE[0]], fill=(80, 80, 80), width=4)
+    font_paths = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    )
+    font = None
+    for font_path in font_paths:
+        try:
+            font = ImageFont.truetype(font_path, 18)
+            break
+        except OSError:
+            continue
+    if font is None:
+        font = ImageFont.load_default()
+
+    for region, (label, x, y) in REGION_LABELS.items():
+        draw.text((x + 1, y + 1), label, font=font, fill=(60, 60, 60), anchor="mm")
+        draw.text((x, y), label, font=font, fill=(255, 255, 255), anchor="mm")
 
     output = io.BytesIO()
     image.save(output, format="PNG")
@@ -124,17 +190,8 @@ async def region_distribution(interaction: discord.Interaction) -> None:
             role_counts[member_region_roles[0]] += 1
 
     counts = {name: role_counts[name] for name in REGION_ROLE_NAMES}
-    map_path = Path(os.getenv("TOCHIGI_MAP_PATH", "assets/tochigi_region_distribution.png"))
-    if not map_path.exists():
-        await interaction.followup.send(
-            f"地図ファイルが見つかりません: `{map_path}`\n"
-            "READMEの手順に従って添付画像を配置してください。",
-            ephemeral=True,
-        )
-        return
-
     try:
-        map_file = recolor_map(map_path, counts)
+        map_file = create_region_map(counts)
     except Exception as exc:
         await interaction.followup.send(f"地図の生成に失敗しました: {exc}", ephemeral=True)
         return
