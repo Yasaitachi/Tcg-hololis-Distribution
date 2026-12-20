@@ -1,6 +1,9 @@
 import io
+import json
 import os
+import urllib.request
 from collections import Counter
+from functools import lru_cache
 
 import discord
 from discord import app_commands
@@ -65,87 +68,130 @@ def heat_color(count: int, maximum: int) -> tuple[int, int, int]:
     return stops[-1][1]
 
 
-TOCHIGI_OUTLINE = [
-    (265, 55), (300, 38), (330, 48), (360, 38), (390, 58),
-    (430, 58), (470, 78), (510, 98), (530, 128), (550, 170),
-    (550, 220), (565, 260), (555, 300), (575, 340), (590, 380),
-    (575, 430), (560, 480), (550, 520), (530, 560), (500, 600),
-    (460, 625), (420, 650), (370, 665), (330, 635), (280, 620),
-    (240, 600), (210, 565), (180, 530), (150, 500), (160, 450),
-    (135, 410), (120, 370), (105, 330), (115, 290), (100, 250),
-    (115, 220), (120, 180), (145, 145), (175, 115), (205, 85),
-    (235, 65),
-]
-
-REGION_POLYGONS = {
-    "那須エリア": [(80, 35), (540, 35), (560, 240), (470, 290), (380, 270), (300, 310), (250, 280), (150, 300), (90, 250)],
-    "県央エリア": [(90, 250), (250, 280), (380, 270), (420, 370), (330, 460), (220, 430), (100, 390)],
-    "県東エリア": [(380, 270), (560, 240), (580, 430), (460, 500), (330, 460), (420, 370)],
-    "日光エリア": [(80, 150), (250, 280), (300, 310), (330, 460), (220, 430), (100, 390), (90, 250)],
-    "県南エリア": [(100, 390), (330, 460), (460, 500), (580, 430), (570, 650), (380, 690), (200, 620), (90, 520)],
+REGION_MUNICIPALITIES = {
+    "那須エリア": {
+        "大田原市", "那須塩原市", "那須町", "那珂川町",
+    },
+    "県央エリア": {
+        "宇都宮市", "鹿沼市", "上三川町", "下野市", "壬生町",
+        "真岡市", "益子町", "市貝町", "芳賀町",
+    },
+    "県東エリア": {
+        "さくら市", "矢板市", "那須烏山市", "高根沢町", "茂木町",
+    },
+    "日光エリア": {
+        "日光市", "塩谷町",
+    },
+    "県南エリア": {
+        "足利市", "佐野市", "栃木市", "小山市", "野木町",
+    },
 }
 
-REGION_LABELS = {
-    "那須エリア": ("Nasu", 350, 175),
-    "県央エリア": ("Ken-ou", 235, 365),
-    "県東エリア": ("Ken-toh", 455, 385),
-    "日光エリア": ("Nikko", 175, 470),
-    "県南エリア": ("Ken-nan", 350, 575),
-}
+MUNICIPALITY_GEOJSON_API = "https://api.github.com/repos/niiyz/JapanCityGeoJson/contents/geojson/09"
+MUNICIPALITY_GEOJSON_RAW = "https://raw.githubusercontent.com/niiyz/JapanCityGeoJson/master/"
+
+
+@lru_cache(maxsize=1)
+def fetch_municipality_features() -> tuple[dict, ...]:
+    request = urllib.request.Request(
+        MUNICIPALITY_GEOJSON_API,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "Tcg-hololis-Distribution"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        entries = json.load(response)
+
+    features = []
+    for entry in entries:
+        if not entry["name"].endswith(".json"):
+            continue
+        url = MUNICIPALITY_GEOJSON_RAW + entry["path"]
+        with urllib.request.urlopen(url, timeout=30) as response:
+            collection = json.load(response)
+        features.extend(collection.get("features", []))
+    return tuple(features)
+
+
+def geometry_rings(geometry: dict):
+    if geometry["type"] == "Polygon":
+        return [geometry["coordinates"][0]]
+    if geometry["type"] == "MultiPolygon":
+        return [polygon[0] for polygon in geometry["coordinates"]]
+    return []
+
+
+def municipality_name(feature: dict) -> str:
+    properties = feature.get("properties", {})
+    return properties.get("N03_004") or properties.get("N03_003") or ""
+
+
+def fallback_region(coordinates) -> str:
+    lon = sum(point[0] for point in coordinates) / len(coordinates)
+    lat = sum(point[1] for point in coordinates) / len(coordinates)
+    if lat >= 36.78:
+        return "那須エリア"
+    if lon < 139.78 and lat >= 36.55:
+        return "日光エリア"
+    if lon >= 140.08:
+        return "県東エリア"
+    if lat < 36.42:
+        return "県南エリア"
+    return "県央エリア"
 
 
 def create_region_map(counts: dict[str, int]) -> io.BytesIO:
-    width, height = 640, 720
-    image = Image.new("RGB", (width, height), (248, 250, 252))
-    province_mask = Image.new("1", (width, height), 0)
-    province_draw = ImageDraw.Draw(province_mask)
-    province_draw.polygon(TOCHIGI_OUTLINE, fill=1)
-
-    region_masks = {}
-    for region, polygon in REGION_POLYGONS.items():
-        mask = Image.new("1", (width, height), 0)
-        ImageDraw.Draw(mask).polygon(polygon, fill=1)
-        region_masks[region] = mask
-
+    features = fetch_municipality_features()
     maximum = max(counts.values(), default=0)
     region_colors = {
         region: heat_color(counts.get(region, 0), maximum)
         for region in REGION_ROLE_NAMES
     }
-    provinces = province_mask.load()
-    assignment = {}
+    municipality_region = {
+        municipality: region
+        for region, municipalities in REGION_MUNICIPALITIES.items()
+        for municipality in municipalities
+    }
 
-    for y in range(height):
-        for x in range(width):
-            if not provinces[x, y]:
-                continue
-            containing = [
-                region for region in REGION_ROLE_NAMES
-                if region_masks[region].getpixel((x, y))
-            ]
-            if containing:
-                assignment[x, y] = containing[0]
-                continue
+    all_coordinates = []
+    prepared = []
+    for feature in features:
+        name = municipality_name(feature)
+        if not name:
+            continue
+        for ring in geometry_rings(feature["geometry"]):
+            if ring:
+                region = municipality_region.get(name, fallback_region(ring))
+                prepared.append((region, ring))
+                all_coordinates.extend(ring)
+    if not all_coordinates:
+        raise RuntimeError("栃木県の市町村境界データを取得できませんでした")
 
-            nearest_region = min(
-                REGION_LABELS,
-                key=lambda region: (x - REGION_LABELS[region][1]) ** 2
-                + (y - REGION_LABELS[region][2]) ** 2,
-            )
-            assignment[x, y] = nearest_region
+    longitudes = [coordinate[0] for coordinate in all_coordinates]
+    latitudes = [coordinate[1] for coordinate in all_coordinates]
+    min_lon, max_lon = min(longitudes), max(longitudes)
+    min_lat, max_lat = min(latitudes), max(latitudes)
 
-    pixels = image.load()
-    for (x, y), region in assignment.items():
-        pixels[x, y] = region_colors[region]
+    width, height = 760, 820
+    padding = 45
+    drawable_width = width - 2 * padding
+    drawable_height = height - 2 * padding
+    scale = min(drawable_width / (max_lon - min_lon), drawable_height / (max_lat - min_lat))
+    offset_x = (width - (max_lon - min_lon) * scale) / 2
+    offset_y = (height - (max_lat - min_lat) * scale) / 2
 
+    def project(coordinate):
+        lon, lat = coordinate
+        return (
+            round(offset_x + (lon - min_lon) * scale),
+            round(height - offset_y - (lat - min_lat) * scale),
+        )
+
+    image = Image.new("RGB", (width, height), (248, 250, 252))
     draw = ImageDraw.Draw(image)
-    for (x, y), region in assignment.items():
-        for dx, dy in ((1, 0), (0, 1)):
-            neighbor = assignment.get((x + dx, y + dy))
-            if neighbor is not None and neighbor != region:
-                draw.point((x, y), fill=(255, 255, 255))
+    for region, ring in prepared:
+        points = [project(coordinate) for coordinate in ring]
+        draw.polygon(points, fill=region_colors[region])
+        draw.line(points + [points[0]], fill=(245, 245, 245), width=2)
 
-    draw.line(TOCHIGI_OUTLINE + [TOCHIGI_OUTLINE[0]], fill=(80, 80, 80), width=4)
     font_paths = (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "C:/Windows/Fonts/arial.ttf",
@@ -160,9 +206,18 @@ def create_region_map(counts: dict[str, int]) -> io.BytesIO:
     if font is None:
         font = ImageFont.load_default()
 
-    for region, (label, x, y) in REGION_LABELS.items():
-        draw.text((x + 1, y + 1), label, font=font, fill=(60, 60, 60), anchor="mm")
-        draw.text((x, y), label, font=font, fill=(255, 255, 255), anchor="mm")
+    label_points = {
+        "那須エリア": (0.62, 0.18),
+        "県央エリア": (0.43, 0.46),
+        "県東エリア": (0.70, 0.48),
+        "日光エリア": (0.28, 0.64),
+        "県南エリア": (0.55, 0.78),
+    }
+    for region, (x_ratio, y_ratio) in label_points.items():
+        x = round(width * x_ratio)
+        y = round(height * y_ratio)
+        draw.text((x + 1, y + 1), region, font=font, fill=(50, 50, 50), anchor="mm")
+        draw.text((x, y), region, font=font, fill=(255, 255, 255), anchor="mm")
 
     output = io.BytesIO()
     image.save(output, format="PNG")
